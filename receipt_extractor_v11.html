@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="zh-HK"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>票據自動整理工具 v1</title>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<style>
+body{font-family:-apple-system,"Microsoft JhengHei","PingFang HK",sans-serif;margin:0;background:#f4f6f8;color:#222}
+header{background:#1f4e79;color:#fff;padding:14px 24px}header h1{margin:0;font-size:20px}header small{opacity:.8}
+main{max-width:1200px;margin:16px auto;padding:0 16px}
+.card{background:#fff;border-radius:8px;padding:16px;margin-bottom:16px;box-shadow:0 1px 3px #0002}
+#drop{border:2px dashed #7a9cc0;border-radius:8px;padding:30px;text-align:center;cursor:pointer;color:#456}
+#drop.hover{background:#e6f0fa}
+button{background:#1f4e79;color:#fff;border:0;border-radius:5px;padding:8px 14px;cursor:pointer;margin-right:6px}
+button.sec{background:#6b7b8c}button.red{background:#b33}button:disabled{opacity:.5}
+table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccd;padding:4px 6px;font-size:14px}
+th{background:#e8eef5}td input{width:100%;border:0;background:transparent;font:inherit;padding:4px;box-sizing:border-box}
+td input:focus{outline:2px solid #4a90d9;background:#fffbe6}
+td.n input{text-align:right}tr.low td{background:#fff3f0}
+#log{font-size:13px;color:#555;max-height:120px;overflow:auto;white-space:pre-wrap}
+progress{width:100%}
+details pre{max-height:200px;overflow:auto;background:#f0f0f0;padding:8px;font-size:12px}
+@media print{header,#drop,.noprint,#log,details{display:none!important}.card{box-shadow:none}td input{font-size:12px}}
+</style></head><body>
+<header><h1>票據自動整理工具 <small>v1</small></h1><small>上載單據圖片 / PDF → 自動提取 → 核對修改 → 匯出 Excel / PDF(資料只喺你部瀏覽器處理,唔會上傳)</small></header>
+<main>
+<div class="card noprint">
+<div id="drop">📂 拖放檔案到此,或撳一下選擇(JPG / PNG / PDF,可多選)<input id="file" type="file" multiple accept="image/*,.pdf" hidden></div>
+<p><label>OCR 語言:<select id="lang"><option value="chi_sim+chi_tra+eng">簡+繁+英(建議)</option><option value="chi_sim+eng">簡+英</option><option value="chi_tra+eng">繁+英</option><option value="eng">英文</option></select></label></p>
+<progress id="prog" value="0" max="1" hidden></progress><div id="log"></div>
+</div>
+<div class="card noprint" id="aiCard">
+<b>🤖 AI 補讀(可選,手寫單/困難相片建議開)</b>
+<p style="margin:6px 0">
+模式:<select id="aiMode"><option value="off">關閉(只用本機 OCR)</option><option value="fallback">本機讀唔到日期/金額時先用 AI</option><option value="always">全部單據都用 AI</option></select>
+&nbsp;供應商:<select id="aiProv"><option value="gemini">Google Gemini</option><option value="perplexity">Perplexity</option><option value="openai">OpenAI</option></select>
+&nbsp;模型:<input id="aiModel" size="22" placeholder="gemini-flash-latest">
+&nbsp;API Key:<input id="aiKey" type="password" size="26" placeholder="貼上 API key">
+<button class="sec" onclick="saveAi()" style="padding:4px 10px">儲存設定</button></p>
+<p style="font-size:12px;color:#b33;margin:0">⚠ 開啟後,單據圖片會傳送到所選供應商既伺服器處理(Key 只存喺本機瀏覽器 localStorage)。含敏感資料既單據請先確認公司政策。AI 結果同 OCR 一樣需要人手核對。</p>
+</div>
+<div class="card">
+<div class="noprint" style="margin-bottom:10px">
+<button onclick="addRow()">＋ 新增一行</button>
+<button class="sec" onclick="sortRows()">按日期排序</button>
+<button onclick="exportXlsx()">匯出 Excel</button>
+<button onclick="exportCsv()" class="sec">匯出 CSV</button>
+<button onclick="exportPdf()">匯出 PDF</button>
+<button class="red" onclick="if(confirm('清空所有資料?')){rows=[];render()}">清空</button>
+</div>
+<table id="tbl"><thead><tr><th style="width:40px">#</th><th style="width:130px">交易日期</th><th>貨品簡述</th><th style="width:105px">人民幣 CNY</th><th style="width:105px">港幣 HKD</th><th style="width:105px">美元 USD</th><th style="width:150px">其他幣種<br><small>(幣別 金額)</small></th><th style="width:150px">備註</th><th style="width:130px">來源 / 類型</th><th class="noprint" style="width:50px"></th></tr></thead><tbody></tbody>
+<tfoot><tr><th colspan="3" style="text-align:right">合計(按幣種)</th><th id="s_CNY" style="text-align:right">0.00</th><th id="s_HKD" style="text-align:right">0.00</th><th id="s_USD" style="text-align:right">0.00</th><th id="s_OTH" style="font-size:12px"></th><th colspan="3"></th></tr></tfoot></table>
+<p class="noprint" style="font-size:12px;color:#777">淺紅底 = 日期或金額未能辨認,請特別核對。金額會按單據註明既幣種放入對應欄;其他幣種欄請輸入如「EUR 12.50」。單據上若同時有兩種幣種(例如 HKD 實付 + CNY 訂單價),主金額放實付幣種,另一個記喺備註。日期格式如 01/07/26 會按日/月/年處理。</p>
+</div>
+<div class="card noprint"><details><summary>查看 OCR 原文(排錯用)</summary><pre id="raw"></pre></details></div>
+</main>
+<script>
+pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js';
+let rows=[];const $=id=>document.getElementById(id);
+const log=m=>{$('log').textContent+=m+'\n';$('log').scrollTop=1e9};
+const drop=$('drop'),fi=$('file');
+drop.onclick=()=>fi.click();
+fi.onchange=()=>handle([...fi.files]);
+drop.ondragover=e=>{e.preventDefault();drop.classList.add('hover')};
+drop.ondragleave=()=>drop.classList.remove('hover');
+drop.ondrop=e=>{e.preventDefault();drop.classList.remove('hover');handle([...e.dataTransfer.files])};
+document.addEventListener('paste',e=>{const f=[...e.clipboardData.files];if(f.length)handle(f)});
+
+function detectPaper(bmp){
+  const k=Math.min(1,500/Math.max(bmp.width,bmp.height));
+  const w=Math.max(1,Math.round(bmp.width*k)),hh=Math.max(1,Math.round(bmp.height*k));
+  const c=document.createElement('canvas');c.width=w;c.height=hh;
+  const x=c.getContext('2d',{willReadFrequently:true});x.drawImage(bmp,0,0,w,hh);
+  const d=x.getImageData(0,0,w,hh).data;
+  const col=new Float32Array(w),row=new Float32Array(hh);
+  for(let j=0;j<hh;j++)for(let i=0;i<w;i++){
+    const p=(j*w+i)*4,r=d[p],g=d[p+1],b=d[p+2],mx=Math.max(r,g,b),mn=Math.min(r,g,b);
+    if((r+g+b)/3>140&&mx-mn<55){col[i]++;row[j]++}
+  }
+  const mc=Math.max(...col),mr=Math.max(...row);
+  if(mc<hh*0.1)return null;
+  let x0=0,x1=w-1,y0=0,y1=hh-1;
+  while(x0<w&&col[x0]<mc*0.25)x0++;while(x1>0&&col[x1]<mc*0.25)x1--;
+  while(y0<hh&&row[y0]<mr*0.25)y0++;while(y1>0&&row[y1]<mr*0.25)y1--;
+  if(x1<=x0||y1<=y0)return null;
+  const area=(x1-x0)*(y1-y0)/(w*hh);
+  if(area>0.8||area<0.04)return null;
+  const mx=(x1-x0)*0.05,my=(y1-y0)*0.03;
+  x0=Math.max(0,x0-mx);x1=Math.min(w-1,x1+mx);y0=Math.max(0,y0-my);y1=Math.min(hh-1,y1+my);
+  return{sx:x0/k,sy:y0/k,sw:(x1-x0)/k,sh:(y1-y0)/k};
+}
+async function prep(src,mode){
+  let bmp;
+  if(src instanceof HTMLCanvasElement){bmp=src}else{bmp=await createImageBitmap(src)}
+  let box=null;try{box=detectPaper(bmp)}catch(e){}
+  const photo=!!box;
+  if(!box)box={sx:0,sy:0,sw:bmp.width,sh:bmp.height};
+  if(photo&&mode!=='r')log('  → 偵測到相片中既單據,已自動裁切並去除背景');
+  const w0=box.sw,h0=box.sh;
+  let sc=Math.min(4,Math.max(1,(photo?1800:2200)/w0));
+  if(w0*sc>4500)sc=4500/w0;if(h0*sc>8000)sc=8000/h0;
+  const c=document.createElement('canvas');c.width=Math.round(w0*sc);c.height=Math.round(h0*sc);
+  const x=c.getContext('2d',{willReadFrequently:true});
+  x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);
+  x.imageSmoothingQuality='high';x.drawImage(bmp,box.sx,box.sy,box.sw,box.sh,0,0,c.width,c.height);
+  const im=x.getImageData(0,0,c.width,c.height),d=im.data;
+  // 取 RGB 最大值做灰階:紅/藍印章會變白被移除,黑字保留
+  const n=c.width*c.height,g=new Uint8ClampedArray(n);
+  for(let i=0,p=0;i<n;i++,p+=4)g[i]=(mode==='r')?d[p]:Math.max(d[p],d[p+1],d[p+2]);
+  let out=g;
+  if(photo){
+    // 背景光線均勻化(去陰影/反光)
+    const gc=document.createElement('canvas');gc.width=c.width;gc.height=c.height;
+    const gx=gc.getContext('2d',{willReadFrequently:true});
+    const gi=gx.createImageData(c.width,c.height);
+    for(let i=0,p=0;i<n;i++,p+=4){gi.data[p]=gi.data[p+1]=gi.data[p+2]=g[i];gi.data[p+3]=255}
+    gx.putImageData(gi,0,0);
+    const bc=document.createElement('canvas');bc.width=c.width;bc.height=c.height;
+    const bx=bc.getContext('2d',{willReadFrequently:true});
+    bx.filter='blur('+Math.max(8,Math.round(c.width/40))+'px)';bx.drawImage(gc,0,0);
+    const bd=bx.getImageData(0,0,c.width,c.height).data;
+    out=new Uint8ClampedArray(n);
+    for(let i=0,p=0;i<n;i++,p+=4){const bgv=Math.max(bd[p],40);out[i]=Math.min(255,g[i]/bgv*235)}
+  }
+  let lo=255,hi=0;for(let i=0;i<n;i++){if(out[i]<lo)lo=out[i];if(out[i]>hi)hi=out[i]}
+  const k=hi>lo?255/(hi-lo):1;
+  for(let i=0,p=0;i<n;i++,p+=4){let v=(out[i]-lo)*k;if(photo)v=v>170?255:v*1.0;d[p]=d[p+1]=d[p+2]=v}
+  x.putImageData(im,0,0);return c;
+}
+async function ocr(cv,psm){
+  const w=await Tesseract.createWorker($('lang').value,1,{logger:m=>{if(m.status==='recognizing text')$('prog').value=m.progress}});
+  await w.setParameters({tessedit_pageseg_mode:String(psm||3),preserve_interword_spaces:'1'});
+  const r=await w.recognize(cv);await w.terminate();return{text:r.data.text,conf:r.data.confidence||0};
+}
+function rotCanvas(cv,deg){
+  if(!deg)return cv;
+  const c=document.createElement('canvas');const sw=deg===180;
+  c.width=sw?cv.width:cv.height;c.height=sw?cv.height:cv.width;
+  const x=c.getContext('2d');x.translate(c.width/2,c.height/2);x.rotate(deg*Math.PI/180);
+  x.drawImage(cv,-cv.width/2,-cv.height/2);return c;
+}
+const okP=t=>{const p=parse(t);return p.date&&p.amt};
+async function ocrLocal(src,quick){
+  const cv=await prep(src,'max');
+  const r0=await ocr(cv,3);let t=r0.text;
+  if(okP(t)||quick)return t;
+  log('  → 結果不完整,嘗試旋轉方向…');
+  let best={t:r0.text,c:r0.conf,deg:0};
+  for(const deg of [90,270,180]){
+    const r=await ocr(rotCanvas(cv,deg),3);
+    if(r.conf>best.c)best={t:r.text,c:r.conf,deg};
+  }
+  if(best.deg)log('  → 判斷單據需旋轉 '+best.deg+'°');
+  t=best.t;
+  if(okP(t))return t;
+  log('  → 用手寫模式(保留藍色墨水)再讀…');
+  const cvr=rotCanvas(await prep(src,'r'),best.deg);
+  t+='\n'+(await ocr(cvr,3)).text;
+  if(okP(t))return t;
+  t+='\n'+(await ocr(cvr,11)).text;
+  return t;
+}
+// ===== AI 補讀 =====
+function loadAi(){try{const s=JSON.parse(localStorage.getItem('rcpAI')||'{}');$('aiMode').value=s.mode||'off';$('aiProv').value=s.prov||'gemini';$('aiModel').value=s.model||'';$('aiKey').value=s.key||''}catch(e){}}
+function saveAi(){localStorage.setItem('rcpAI',JSON.stringify({mode:$('aiMode').value,prov:$('aiProv').value,model:$('aiModel').value,key:$('aiKey').value}));log('✔ AI 設定已儲存')}
+async function jpegB64(src){
+  const bmp=await createImageBitmap(src);const k=Math.min(1,1800/Math.max(bmp.width,bmp.height));
+  const c=document.createElement('canvas');c.width=Math.round(bmp.width*k);c.height=Math.round(bmp.height*k);
+  const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);x.drawImage(bmp,0,0,c.width,c.height);
+  return c.toDataURL('image/jpeg',0.88).split(',')[1];
+}
+const AI_PROMPT='你係單據資料提取助手。呢張圖係一張收據/發票/付款記錄/訂單截圖(可能係手寫、側放或相片)。請讀出並只回傳一個 JSON 物件,欄位:\n{"date":"YYYY-MM-DD 或 null(交易/開單日期,日/月/年格式如 01/07/26 = 2026-07-01)","item":"貨品或事由簡述,繁體中文,40字內,包括發出公司/商戶","currency":"CNY|HKD|USD|EUR|... 按單據標示,$ 無註明按 HKD,¥ 按 CNY","amount":實際交易/實付總額(數字,唔係餘額、找續或原價),"note":"其他重要資訊,例如原價/匯率/大寫金額,冇就空字串","confidence":"high|medium|low"}\n睇唔清楚就填 null,絕對唔好估。只輸出 JSON。';
+async function callAI(src){
+  const key=$('aiKey').value.trim();if(!key)throw new Error('未輸入 API Key');
+  const prov=$('aiProv').value;const b64=await jpegB64(src);let txt='';
+  if(prov==='gemini'){
+    const model=$('aiModel').value.trim()||'gemini-flash-latest';
+    const res=await fetch('https://generativelanguage.googleapis.com/v1beta/models/'+encodeURIComponent(model)+':generateContent',{method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':key},
+      body:JSON.stringify({contents:[{parts:[{inline_data:{mime_type:'image/jpeg',data:b64}},{text:AI_PROMPT}]}],generationConfig:{responseMimeType:'application/json',temperature:0}})});
+    if(!res.ok)throw new Error('Gemini '+res.status+' '+(await res.text()).slice(0,200));
+    const j=await res.json();txt=(j.candidates&&j.candidates[0]&&j.candidates[0].content.parts.map(p=>p.text||'').join(''))||'';
+  }else if(prov==='perplexity'){
+    const model=$('aiModel').value.trim()||'openai/gpt-6-luna';
+    const schema={type:'object',properties:{date:{type:['string','null']},item:{type:'string'},currency:{type:'string'},amount:{type:['number','null']},note:{type:'string'},confidence:{type:'string'}},required:['date','item','currency','amount','note','confidence']};
+    const res=await fetch('https://api.perplexity.ai/v1/agent',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+key},
+      body:JSON.stringify({model,input:[{role:'user',content:[{type:'input_text',text:AI_PROMPT},{type:'input_image',image_url:'data:image/jpeg;base64,'+b64}]}],response_format:{type:'json_schema',json_schema:{name:'receipt',schema}}})});
+    if(!res.ok)throw new Error('Perplexity '+res.status+' '+(await res.text()).slice(0,300));
+    const j=await res.json();
+    txt=(j.output||[]).filter(o=>o.type==='message').flatMap(o=>o.content||[]).filter(c=>c.type==='output_text').map(c=>c.text).join('')||j.output_text||'';
+  }else{
+    const model=$('aiModel').value.trim()||'gpt-4o-mini';
+    const res=await fetch('https://api.openai.com/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+key},
+      body:JSON.stringify({model,temperature:0,response_format:{type:'json_object'},messages:[{role:'user',content:[{type:'text',text:AI_PROMPT},{type:'image_url',image_url:{url:'data:image/jpeg;base64,'+b64}}]}]})});
+    if(!res.ok)throw new Error('OpenAI '+res.status+' '+(await res.text()).slice(0,200));
+    const j=await res.json();txt=j.choices[0].message.content||'';
+  }
+  txt=txt.replace(/^```(?:json)?/i,'').replace(/```$/,'').trim();
+  const o=JSON.parse(txt);return o;
+}
+function mergeAI(r,ai,always){
+  if(!ai)return;
+  const okd=/^\d{4}-\d{2}-\d{2}$/.test(ai.date||'');
+  const amt=ai.amount!=null&&!isNaN(parseFloat(ai.amount))?String(parseFloat(ai.amount)):'';
+  if(okd&&(always||!r.date))r.date=ai.date;
+  if(amt&&(always||!r.amt)){r.amt=amt;r.cur=ncur(String(ai.currency||'CNY'))}
+  if(ai.item&&(always||!r.item||/^收據/.test(r.item)))r.item=ai.item;
+  r.note=[r.note,ai.note,'AI 讀取(信心:'+(ai.confidence||'?')+'),請核對'].filter(Boolean).join(';');
+  r.type=(r.type||'')+' +AI';r.conf=!!(r.date&&r.amt);
+}
+async function readDoc(src){
+  const mode=$('aiMode').value,hasKey=$('aiKey').value.trim();
+  const useAI=mode!=='off'&&hasKey;
+  if(mode!=='off'&&!hasKey)log('  ⚠ 已揀 AI 模式但未輸入 API Key,只用本機 OCR');
+  let t='',ai=null;
+  if(!(useAI&&mode==='always'))t=await ocrLocal(src,useAI);
+  if(useAI&&(mode==='always'||!okP(t))){
+    log('  → 傳送去 AI 讀取…');
+    try{ai=await callAI(src);log('  ✔ AI 已回傳')}catch(e){log('  ✖ AI 失敗:'+e.message);if(mode==='always'&&!t)t=await ocrLocal(src,false)}
+  }
+  return{t,ai,always:mode==='always'};
+}
+async function handle(files){
+  $('prog').hidden=false;
+  for(const f of files){
+    try{
+      log('處理中:'+f.name);
+      let docs=[];
+      if(f.type==='application/pdf'||/\.pdf$/i.test(f.name)){
+        const pdf=await pdfjsLib.getDocument({data:await f.arrayBuffer()}).promise;
+        for(let p=1;p<=pdf.numPages;p++){
+          const page=await pdf.getPage(p);
+          const tc=await page.getTextContent();
+          let t=tc.items.map(i=>i.str).join('\n');
+          if(t.replace(/\s/g,'').length<30){
+            const vp=page.getViewport({scale:2.5});const c=document.createElement('canvas');
+            c.width=vp.width;c.height=vp.height;
+            await page.render({canvasContext:c.getContext('2d'),viewport:vp}).promise;
+            docs.push(await readDoc(c));
+          }else docs.push({t,ai:null});
+        }
+      }else{ docs.push(await readDoc(f)); }
+      docs.forEach((o,i)=>{
+        $('raw').textContent+='==== '+f.name+' ====\n'+o.t+(o.ai?'\n[AI] '+JSON.stringify(o.ai):'')+'\n';
+        const r=parse(o.t);r.src=f.name+(docs.length>1?' (p'+(i+1)+')':'');
+        mergeAI(r,o.ai,o.always);
+        rows.push(r);
+      });
+      log('✔ 完成:'+f.name);
+    }catch(e){log('✖ 失敗:'+f.name+' - '+e.message)}
+    render();
+  }
+  $('prog').hidden=true;fi.value='';
+}
+function norm(t){
+  t=t.replace(/(\d)([Oo]{1,4})(?![A-Za-z])/g,(m,a,b)=>a+'0'.repeat(b.length)).replace(/(?<![A-Za-z\d])[Zz](?=0\d{2}[-/.,。年])/g,'2');
+  t=t.replace(/(\d)[ \t]*\n+[ \t]*\.(\d{1,2})(?!\d)/g,'$1.$2').replace(/(\d)[ \t]+\.(\d{1,2})(?!\d)/g,'$1.$2').replace(/(?<=\d)[OoＯ](?=[\d\- /])/g,'0').replace(/(?<=[-/.])[OoＯ](?=\d)/g,'0');
+  t=t.replace(/\b[uU][sS5][pP]?[dD]\s*(?=\d)/g,'USD').replace(/[羊关关#￥¥]\s*(?=\d+[.,]\d{2})/g,'¥').replace(/[￥¥羊]\s*(?=\d)/g,'¥').replace(/\bY\s*(?=\d)/g,'¥').replace(/(\d)\s+([.．])\s*(?=\d)/g,'$1.').replace(/(\d)\s*[.．]\s*(\d{2})(?!\d)/g,'$1.$2').replace(/，/g,',').replace(/：/g,':');
+  t=t.replace(/([\u4e00-\u9fff\u3000-\u303f])[ \t]+(?=[\u4e00-\u9fff])/g,'$1');
+  t=t.replace(/([\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff])/g,'$1');
+  return t;
+}
+function pad(n){return String(n).padStart(2,'0')}
+function ymd(y,m,d){return y+'-'+pad(m)+'-'+pad(d)}
+function dmy(d,m,y){y=String(y);if(y.length===2)y='20'+y;d=+d;m=+m;if(m>12&&d<=12){const x=d;d=m;m=x}return ymd(y,m,d)}
+function findDate(t,labels){
+  const Y='(20\\d{2})\\s*[-/.,。年]\\s*(\\d{1,2})\\s*[-/.,。月]\\s*(\\d{1,2})(?!\\d)';
+  const D='(\\d{1,2})\\s*[/.-]\\s*(\\d{1,2})\\s*[/.-]\\s*(\\d{4}|\\d{2})(?!\\d)';
+  for(const l of labels){
+    let m=t.match(new RegExp(l+'[^\\d]{0,8}'+Y));if(m)return ymd(m[1],m[2],m[3]);
+    m=t.match(new RegExp(l+'[^\\d]{0,8}'+D));if(m)return dmy(m[1],m[2],m[3]);
+  }
+  let m=t.match(new RegExp(Y));if(m)return ymd(m[1],m[2],m[3]);
+  m=t.match(new RegExp('(?<![\\d/.-])'+D));if(m)return dmy(m[1],m[2],m[3]);
+  return '';
+}
+function num(s){return s?s.replace(/,/g,''):''}
+
+function taxTriple(t){
+  const vals=[...new Set([...t.matchAll(/(\d{1,3}(?:,\d{3})+|\d+)\.(\d{2})(?!\d)/g)].map(m=>Math.round(parseFloat(m[1].replace(/,/g,'')+'.'+m[2])*100)))].filter(v=>v>0);
+  let best=null;
+  for(const a of vals)for(const b of vals){
+    if(a===b)continue;
+    for(const c of vals){
+      if(c<=a||c<=b)continue;
+      if(Math.abs(a+b-c)<=2){
+        const r=b/a;
+        if(r>0.005&&r<0.14&&b<a){ if(!best||c>best.c)best={net:a,tax:b,c} }
+      }
+    }
+  }
+  return best;
+}
+function invAmount(t){
+  const sm=t.match(/[小少]\s*[写寫冩][^\d]{0,8}(\d+(?:,\d{3})*\.\d{2})/);
+  if(sm)return num(sm[1]);
+  const tr=taxTriple(t);
+  if(tr)return(tr.c/100).toFixed(2);
+  const all=[...t.matchAll(/¥\s*(\d+(?:,\d{3})*\.\d{2})/g)].map(m=>parseFloat(m[1].replace(/,/g,'')));
+  return all.length?Math.max(...all).toFixed(2):'';
+}
+function invItem(t,lines){
+  let it=[...t.matchAll(/[*＊][^*＊\n]{1,20}[*＊][^\n]{1,40}/g)].map(m=>m[0].replace(/\s+/g,' ').trim());
+  if(!it.length){
+    const i=lines.findIndex(l=>/项目名称|項目名稱|目名称/.test(l));
+    if(i>=0){for(let j=i;j<Math.min(i+4,lines.length);j++){const l=lines[j];if(/合\s*[计計]/.test(l))break;const m=l.match(/[*＊][^\n]+/);if(m){it.push(m[0].trim());break}}}
+  }
+  it=it.map(s=>s.replace(/\s+\d+(\.\d+)?\s.*$/,''));
+  return it.join(';');
+}
+
+function cnCap(s){
+  const D={零:0,〇:0,壹:1,一:1,貳:2,贰:2,二:2,兩:2,叁:3,叄:3,參:3,三:3,肆:4,四:4,伍:5,五:5,陸:6,陆:6,六:6,柒:7,七:7,捌:8,八:8,玖:9,九:9};
+  const U={拾:10,十:10,佰:100,百:100,仟:1000,千:1000};
+  let total=0,sec=0,num=0,i=0;
+  for(;i<s.length;i++){const c=s[i];
+    if(c in D)num=D[c];
+    else if(c in U){sec+=(num||1)*U[c];num=0}
+    else if(c==='萬'||c==='万'){total+=(sec+num)*10000;sec=0;num=0}
+    else if(c==='元'||c==='圓'||c==='圆'){i++;break}
+  }
+  let v=total+sec+num,dec=0;
+  for(;i<s.length;i++){const c=s[i];if(c in D)num=D[c];else if(c==='角'){dec+=num*0.1;num=0}else if(c==='分'){dec+=num*0.01;num=0}}
+  return +(v+dec).toFixed(2);
+}
+function findCap(t){
+  const m=t.match(/(?:Total|金\s*[額额]|大[寫写])[^\n]{0,25}?([零〇壹貳贰叁叄參肆伍陸陆柒捌玖一二兩三四五六七八九拾十佰百仟千萬万][零〇壹貳贰叁叄參肆伍陸陆柒捌玖一二兩三四五六七八九拾十佰百仟千萬万角分整正]*[元圓圆][零〇壹貳贰叁叄參肆伍陸陆柒捌玖拾角分整正]*)/);
+  if(!m)return '';const v=cnCap(m[1]);return v>0?String(v):'';
+}
+function parse0(raw){
+  const t=norm(raw);const lines=t.split('\n').map(s=>s.trim()).filter(Boolean);
+  let type='其他',date='',item='',amt='',conf=true,curHint='',tbNote='',capNote='';
+  const TB=/(实付款|實付款|付款时间|付款時間|订单编号|訂單編號|付款详情|付款詳情|商品总价|商品總價|拍下宝贝|拍下寶貝|卖家发货|賣家發貨|确认收货|確認收貨|支付宝交易号|支付寶交易號)/;
+  const AMT='(-?\\d{1,3}(?:,\\d{3})*(?:\\.\\d{1,2})|-?\\d+\\.\\d{1,2})';
+  const KW=/(价税合计|價稅合計|开票日期|開票日期|纳税人识别号|納稅人識別號|统一社会信用代码|统一社會|税率|稅率|电子发票|電子發票|发票号码|發票號碼|购买方|销售方|購買方|銷售方)/;
+  if(KW.test(t)||(!TB.test(t)&&taxTriple(t))){
+    type='發票';
+    date=findDate(t,['开票日期','開票日期','票日期','日期']);
+    amt=invAmount(t);
+    item=invItem(t,lines);
+    const names=[...t.matchAll(/名\s*称[:：]?\s*([^\n]{4,30})/g)].map(m=>m[1].trim());
+    if(names.length>1)item=(item?item+' ':'')+'('+names[1]+')';
+  }else if(TB.test(t)){
+    type='淘寶/1688';
+    date=findDate(t,['付款时间','付款時間','创建时间','創建時間']);
+    const CU='(HKD|HK\\$|CNY|RMB|USD|US\\$|EUR|JPY|GBP|TWD|MOP|SGD|AUD|CAD)';
+    const pm=t.match(new RegExp('[实實买買]\\s*付\\s*[款敖歉][^\\d\\n]{0,14}?(?:'+CU+')?\\s*(\\d+(?:,\\d{3})*\\.\\d{2})','i'));
+    if(pm){amt=num(pm[2]);curHint=pm[1]?ncur(pm[1]):'CNY'}
+    if(!amt){
+      // 標籤與數值分欄讀取時:掃描付款詳情區內所有金額
+      let s0=t.search(/(付款详情|付款詳情|商品总价|商品總價)/),s1=t.search(/(订单信息|訂單信息|订单编号|訂單編號)/);
+      let seg=(s0>=0&&s1>s0)?t.slice(s0,s1):(s0>=0?t.slice(s0,s0+400):t);
+      const tk=[...seg.matchAll(new RegExp('(?:'+CU+'|([¥]))\\s*(\\d+(?:,\\d{3})*\\.\\d{2})','gi'))].map(m=>({c:m[1]?ncur(m[1]):'CNY',a:parseFloat(m[3].replace(/,/g,''))}));
+      const fo=[...t.matchAll(new RegExp(CU+'\\s*(\\d+(?:,\\d{3})*\\.\\d{2})','gi'))].map(m=>({c:ncur(m[1]),a:parseFloat(m[2].replace(/,/g,''))})).filter(x=>x.c!=='CNY');
+      let pick=null;
+      if(fo.length)pick=fo.reduce((p,x)=>x.a>p.a?x:p);
+      else if(tk.length)pick=tk[tk.length-1];
+      if(!pick){
+        const all=[...t.matchAll(new RegExp(CU+'\\s*(\\d+(?:,\\d{3})*\\.\\d{2})','gi'))].map(m=>({c:ncur(m[1]),a:parseFloat(m[2].replace(/,/g,''))}));
+        if(all.length)pick=all.reduce((p,x)=>x.a>p.a?x:p);
+      }
+      if(pick){amt=pick.a.toFixed(2);curHint=pick.c}
+    }
+    const nt=[];
+    const gt=t.match(/(?:商品总价|商品總價)[^\d\n]{0,40}?[¥]\s*(\d+(?:,\d{3})*\.\d{2})/);
+    if(gt&&curHint!=='CNY')nt.push('商品總價 CNY '+num(gt[1]));
+    const fe=t.match(new RegExp('(?:支付手续费|支付手續費|手续费|手續費)[^\\d\\n]{0,12}?'+CU+'?\\s*(\\d+\\.\\d{2})','i'));
+    if(fe&&parseFloat(fe[2])>0)nt.push('手續費 '+(fe[1]?ncur(fe[1]):curHint)+' '+fe[2]);
+    if(!nt.length&&curHint&&curHint!=='CNY'){const cn=[...t.matchAll(/[¥]\s*(\d+(?:,\d{3})*\.\d{2})/g)].map(m=>m[1]);if(cn.length&&amt)nt.push('商品總價(推測) CNY '+Math.max(...cn.map(x=>parseFloat(x.replace(/,/g,'')))).toFixed(2))}
+    tbNote=nt.join(';');
+    const skip=/(交易|付款|订单|訂單|運費|运费|快递|快遞|快件|收取|门卫|門衛|驿站|物流|签收|簽收|添加|加入|申请|申請|评价|评论|删除|打印|复制|已签收|已发货|支付|收货|收貨|时间|時間|编号|編號|快照|服务|服務|包裹|商品总价|店铺|优惠|投诉|电话|地址|广东|廣東|無理由|无理由|极速|極速|退款|退货|确认|延长|查看|自动|代圣|手续费|手續費|切回|送貨|\*{2,}|86-\d{2,3}|[省市].*[镇鎮区區村路號号]|\d{6,})/;
+    const L2=raw.split('\n').flatMap(l=>l.split(/\s{3,}/)).map(s=>norm(s).trim()).filter(Boolean);
+    let start=-1;L2.forEach((l,i)=>{if(/(快|速|通|物流|JT|SF)[^\d]{0,6}\d{8,}/.test(l)&&!/(支付|交易|订单|訂單)/.test(l))start=i});if(start<0)start=L2.findIndex(l=>/包裹\s*\d*/.test(l));if(start<0)start=0;
+    const cand=L2.slice(start+1).filter(l=>!/^[xX×]\s*\d+$/.test(l)).filter(l=>/[\u4e00-\u9fff]/.test(l)&&l.length>=8&&!skip.test(l));
+    const seen=new Set();const names=[];
+    for(const l of cand){const k=l.replace(/\s/g,'').slice(0,18);if(!seen.has(k)){seen.add(k);names.push(l.replace(/\s+/g,' ').replace(/\s*[¥]?\d+\.\d{2}\s*$/,'').replace(/\s*[愈全]$/,''))}}
+    item=names.slice(0,3).join(' / ');
+    const cnt=(t.match(/包裹\d*\s*\(?共(\d+)件/)||[])[1];
+    if(cnt)item+=(item?' ':'')+'[共'+cnt+'件]';
+  }else if(/(余额明细|餘額明細|零钱明细|零錢明細|交易类型|交易類型|商品说明|商品說明|支付成功|转账单号|轉賬單號|交易号|交易號|收款方备注|对方账户|對方帳戶|支付时间|支付時間|扫收钱码|掃收錢碼|二维码付款|二維碼付款)/.test(t)){
+    type='電子支付記錄';
+    date=findDate(t,['交易成功时间','交易成功時間','支付时间','支付時間','转账时间','轉賬時間','交易时间','交易時間','付款时间','付款時間']);
+    // 排除餘額行,避免將餘額當成交易金額
+    const bal=/(余额|餘額|余額|结余|結餘|可用额)/;
+    const clean=lines.filter(l=>!bal.test(l)).join('\n');
+    const SA=/(?:^|[^\d.])([-−—–+﹣－＋])\s*¥?\s*(\d{1,3}(?:,\d{3})*\.\d{2}|\d+\.\d{2})(?!\d)/m;
+    let m=clean.match(SA);
+    if(m)amt=num(m[2]);
+    if(!amt){
+      m=clean.match(/(?:付款金额|付款金額|交易金额|交易金額|支付金额|支付金額|转账金额|轉賬金額|金额|金額)[^\d]{0,8}(\d+(?:,\d{3})*\.\d{2})/);
+      if(m)amt=num(m[1]);
+    }
+    if(!amt){
+      const ids=/(\d{10,})/;
+      const ln=lines.filter(l=>!bal.test(l)&&!ids.test(l));
+      for(const l of ln){const mm=l.match(/(\d{1,3}(?:,\d{3})*\.\d{2}|\d+\.\d{2})(?!\d)/);if(mm){amt=num(mm[1]);break}}
+    }
+    const g=t.match(/(?:商品说明|商品說明|收款方备注|收款方備註|备注|備註)\s*[:：]?\s*([^\n]{2,40})/);
+    const tt=t.match(/(扫收钱码付款|掃收錢碼付款|扫二维码付款|掃二維碼付款|商户消费|转账给|轉賬給|红包)[-—\s]*([^\n]{0,30})/);
+    if(g)item=g[1].trim();else if(tt)item=tt[1]+(tt[2]?'-'+tt[2].replace(/^[-—\s]+/,''):'');else item=lines[1]||'';
+  }else{
+    type=/(收據|收据|Receipt|OFFICIAL|Received|茲收到|兹收到|總金額|总金额|八達通|八达通|找續|找贖|Tel)/i.test(t)?'一般收據':'其他';
+    date=findDate(t,['結帳時間','結賬時間','交易時間','日期','Date','date','時間','时间','列印時間','打印時間']);
+    const bal=/(余额|餘額|余額|结余|結餘|Balance|找續|找贖|現金|Cash)/i;
+    const cl=lines.filter(l=>!bal.test(l)).join('\n');
+    const KWA='(?:總金額|总金额|總計|总计|合計|合计|應付|应付|實付|实付|Grand\\s*Total|Total|TOTAL|Amount\\s*Due|金額|金额|Amount)';
+    const tms=[...cl.matchAll(new RegExp(KWA+'[^\\d\\n]{0,12}(\\d+(?:,\\d{3})*(?:\\.\\d{1,2})?)','g'))].map(m=>parseFloat(m[1].replace(/,/g,'')));
+    const all=[...cl.matchAll(/[¥$]\s*(\d+(?:,\d{3})*(?:\.\d{1,2})?)/g)].map(m=>parseFloat(m[1].replace(/,/g,'')));
+    if(tms.length)amt=String(Math.max(...tms));else if(all.length)amt=String(Math.max(...all));
+    const cp=findCap(t);
+    if(cp){if(!amt)amt=cp;else if(Math.abs(parseFloat(amt)-parseFloat(cp))>0.005)capNote='大寫金額 '+cp+' 與數字 '+amt+' 不符,請核對'}
+    const good=lines.filter(l=>l.length>=4&&/[\u4e00-\u9fffA-Za-z]{3,}/.test(l)&&(l.match(/一/g)||[]).length<2&&!/^(Per|ee|aa|Sa|Tel)/.test(l)&&!/(\d{2}:\d{2}|\d{4}[-/]\d|時間|时间|檯|Tel|收據|收据|總金額|八達通)/.test(l));
+    const iss=lines.find(l=>/(有限公司|Co\.?,?\s*Ltd|LTD)/i.test(l)&&l.length<60);
+    const pay=t.match(/(?:缴付|繳付|Being\s*in\s*payment|付款事由|摘要)[^\n]{0,3}?[.:：\s]*([^\n]{2,40})/i);
+    const rno=t.match(/No\.?\s*[:.]?\s*(\d{5,9})/);
+    const parts=[];if(iss)parts.push(iss.slice(0,30));if(pay){const pv=pay[1].replace(/Being\s*in\s*payment/i,'').replace(/^[\s.:：]+/,'').trim();if(pv)parts.push('繳付:'+pv)};if(rno)parts.push('No.'+rno[1]);
+    item=parts.length?'收據 - '+parts.join(' / '):(good[0]?('收據 - '+good[0].slice(0,36)):'收據(請補貨品/商戶)');
+  }
+  if(!date||!amt)conf=false;
+  return{date,item:item.trim(),amt,type,conf,curHint,tbNote:tbNote||capNote};
+}
+
+
+const CURS='HKD|HK\\$|CNY|RMB|USD|US\\$|EUR|JPY|GBP|TWD|MOP|SGD|AUD|CAD|KRW|THB|MYR|NZD|CHF';
+function ncur(c){c=c.toUpperCase();return c==='HK$'?'HKD':c==='RMB'?'CNY':c==='US$'?'USD':c}
+function parse(raw){
+  const r=parse0(raw);const t=norm(raw);r.cur=r.curHint||'CNY';r.note=r.tbNote||'';
+  const bal=/(余额|餘額|余額|结余|結餘|可用额|Balance)/i;
+  const clean=t.split('\n').filter(l=>!bal.test(l)).join('\n');
+  const re=new RegExp('([-−–+﹣－＋]?)\\s*('+CURS+')\\s*([\\d,]+\\.\\d{2})(?!\\d)','gi');
+  const ms=[...clean.matchAll(re)].map(m=>({s:m[1],c:ncur(m[2]),a:m[3].replace(/,/g,'')}));
+  if(ms.length&&r.type!=='發票'&&r.type!=='淘寶/1688'){
+    const lab=clean.match(new RegExp('(?:订单金额|訂單金額|付款金额|付款金額|交易金额|交易金額|金额|金額)[^\\n\\d]{0,6}('+CURS+')\\s*([\\d,]+\\.\\d{2})','i'));
+    let p=ms.find(x=>x.s)||(lab?{c:ncur(lab[1]),a:lab[2].replace(/,/g,'')}:ms[0]);
+    r.cur=p.c;r.amt=p.a;
+    const seen=new Set([p.c+p.a]);const extra=[];
+    ms.forEach(x=>{if(!seen.has(x.c+x.a)){seen.add(x.c+x.a);extra.push(x.c+' '+x.a)}});
+    if(extra.length)r.note='另有 '+extra.join(', ');
+    const rt=clean.match(new RegExp('1\\s*('+CURS+')\\s*=\\s*([\\d.]+)\\s*('+CURS+')','i'));
+    if(rt)r.note+=(r.note?';':'')+'匯率 1'+ncur(rt[1])+'='+rt[2]+ncur(rt[3]);
+  }
+  if(r.cur==='CNY'&&r.type!=='淘寶/1688'&&r.type!=='發票'&&!/[¥￥]|RMB|人民[幣币]/.test(t)&&/\$\s*\d/.test(t)){r.cur='HKD';r.note+=(r.note?';':'')+'單據用「$」,按港幣處理'}
+  r.conf=!!(r.date&&r.amt);
+  return r;
+}
+function render(){
+  const tb=$('tbl').tBodies[0];tb.innerHTML='';
+  rows.forEach((r,i)=>{
+    if(!r.v){r.v={CNY:'',HKD:'',USD:'',OTH:''};const c=r.cur||'CNY';if(['CNY','HKD','USD'].includes(c))r.v[c]=r.amt||'';else if(r.amt){r.v.OTH=c+' '+r.amt}}
+    const tr=document.createElement('tr');if(!r.date||!(r.v.CNY||r.v.HKD||r.v.USD||r.v.OTH))tr.className='low';
+    tr.innerHTML='<td>'+(i+1)+'</td><td><input type="date"></td><td><input></td><td class="n"><input inputmode="decimal"></td><td class="n"><input inputmode="decimal"></td><td class="n"><input inputmode="decimal"></td><td><input></td><td><input></td><td style="font-size:12px"></td><td class="noprint"><button class="red" style="padding:2px 8px;margin:0">✕</button></td>';
+    const ins=tr.querySelectorAll('input');
+    ins[0].value=r.date||'';ins[1].value=r.item||'';
+    ['CNY','HKD','USD','OTH'].forEach((k,j)=>{ins[2+j].value=r.v[k]||'';ins[2+j].oninput=e=>{r.v[k]=e.target.value;sum()}});
+    ins[6].value=r.note||'';
+    ins[0].oninput=e=>r.date=e.target.value;
+    ins[1].oninput=e=>r.item=e.target.value;
+    ins[5].oninput=e=>{r.v.OTH=e.target.value;sum()};
+    ins[6].oninput=e=>r.note=e.target.value;
+    tr.cells[8].textContent=(r.src||'手動')+' / '+(r.type||'');
+    tr.querySelector('button').onclick=()=>{rows.splice(i,1);render()};
+    tb.appendChild(tr);
+  });
+  sum();
+}
+function pn(s){return parseFloat(String(s||'').replace(/,/g,''))||0}
+function othParse(s){const m=String(s||'').trim().match(/^([A-Za-z$]{2,4})\s*(-?[\d,]+(?:\.\d+)?)$/);return m?{c:ncur(m[1]),a:pn(m[2])}:null}
+function totals(){
+  const t={CNY:0,HKD:0,USD:0},o={};
+  rows.forEach(r=>{if(!r.v)return;t.CNY+=pn(r.v.CNY);t.HKD+=pn(r.v.HKD);t.USD+=pn(r.v.USD);const x=othParse(r.v.OTH);if(x)o[x.c]=(o[x.c]||0)+x.a});
+  return{t,o};
+}
+function sum(){const {t,o}=totals();
+  ['CNY','HKD','USD'].forEach(k=>$('s_'+k).textContent=t[k].toFixed(2));
+  $('s_OTH').textContent=Object.entries(o).map(([c,a])=>c+' '+a.toFixed(2)).join(' / ');}
+function addRow(){rows.push({date:'',item:'',type:'手動',src:'',v:{CNY:'',HKD:'',USD:'',OTH:''},note:''});render()}
+function sortRows(){rows.sort((a,b)=>(a.date||'9').localeCompare(b.date||'9'));render()}
+function data(){return rows.map((r,i)=>({'#':i+1,'交易日期':r.date||'','貨品簡述':r.item||'','人民幣 CNY':r.v&&r.v.CNY?pn(r.v.CNY):'','港幣 HKD':r.v&&r.v.HKD?pn(r.v.HKD):'','美元 USD':r.v&&r.v.USD?pn(r.v.USD):'','其他幣種':(r.v&&r.v.OTH)||'','備註':r.note||'','來源':r.src||'','類型':r.type||''}))}
+function totRow(){const {t,o}=totals();return{'#':'','交易日期':'','貨品簡述':'合計(按幣種)','人民幣 CNY':t.CNY,'港幣 HKD':t.HKD,'美元 USD':t.USD,'其他幣種':Object.entries(o).map(([c,a])=>c+' '+a.toFixed(2)).join(' / '),'備註':'','來源':'','類型':''}}
+function exportXlsx(){
+  if(!rows.length)return alert('未有資料');
+  const ws=XLSX.utils.json_to_sheet(data().concat([totRow()]));
+  ws['!cols']=[{wch:5},{wch:12},{wch:50},{wch:13},{wch:13},{wch:13},{wch:16},{wch:34},{wch:26},{wch:14}];
+  const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,ws,'交易清單');
+  XLSX.writeFile(wb,'交易清單_'+new Date().toISOString().slice(0,10)+'.xlsx');
+}
+function exportCsv(){
+  if(!rows.length)return alert('未有資料');
+  const ws=XLSX.utils.json_to_sheet(data().concat([totRow()]));const csv='\ufeff'+XLSX.utils.sheet_to_csv(ws);
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));
+  a.download='交易清單.csv';a.click();
+}
+function exportPdf(){
+  if(!rows.length)return alert('未有資料');
+  const w=window.open('','_blank');
+  const f=x=>x===''?'':Number(x).toFixed(2);
+  const body=data().map(r=>`<tr><td>${r['#']}</td><td>${r['交易日期']}</td><td>${esc(r['貨品簡述'])}</td><td style="text-align:right">${f(r['人民幣 CNY'])}</td><td style="text-align:right">${f(r['港幣 HKD'])}</td><td style="text-align:right">${f(r['美元 USD'])}</td><td>${esc(r['其他幣種'])}</td><td>${esc(r['備註'])}</td><td>${esc(r['來源'])}</td></tr>`).join('');
+  const T=totRow();
+  w.document.write(`<html><head><meta charset="utf-8"><title>交易清單</title><style>@page{size:A4 landscape}body{font-family:"Microsoft JhengHei","PingFang HK",sans-serif;padding:20px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #888;padding:4px 6px;font-size:11px}th{background:#e8eef5}</style></head><body><h2>交易清單</h2><p>列印日期:${new Date().toLocaleDateString('zh-HK')}</p><table><tr><th>#</th><th>交易日期</th><th>貨品簡述</th><th>人民幣 CNY</th><th>港幣 HKD</th><th>美元 USD</th><th>其他幣種</th><th>備註</th><th>來源</th></tr>${body}<tr><th colspan="3" style="text-align:right">合計(按幣種)</th><th style="text-align:right">${f(T['人民幣 CNY'])}</th><th style="text-align:right">${f(T['港幣 HKD'])}</th><th style="text-align:right">${f(T['美元 USD'])}</th><th>${esc(T['其他幣種'])}</th><th colspan="2"></th></tr></table><script>setTimeout(()=>print(),300)<\/script></body></html>`);
+  w.document.close();
+}
+function esc(s){return String(s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
+loadAi();render();
+</script></body></html>
